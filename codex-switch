@@ -1,0 +1,221 @@
+#!/bin/bash
+
+CODEX_DIR="$HOME/.codex"
+AUTH_FILE="$CODEX_DIR/auth.json"
+
+get_account_id() {
+  local file="$1"
+  jq -r '.tokens.account_id // empty' "$file" 2>/dev/null
+}
+
+list_profiles() {
+  find "$CODEX_DIR" -maxdepth 1 -name "*-auth.json" \
+    | sed 's|.*/||; s/-auth\.json$//' \
+    | sort
+}
+
+show_current() {
+  if [ ! -f "$AUTH_FILE" ]; then
+    echo "No active account (auth.json not found)"
+    return
+  fi
+
+  local current_id
+  current_id=$(get_account_id "$AUTH_FILE")
+
+  if [ -z "$current_id" ]; then
+    echo "Could not read account_id from auth.json"
+    return
+  fi
+
+  local matched=false
+  while IFS= read -r profile; do
+    local pid
+    pid=$(get_account_id "$CODEX_DIR/${profile}-auth.json")
+    if [ "$current_id" = "$pid" ]; then
+      echo "Current account: $profile ($current_id)"
+      matched=true
+      break
+    fi
+  done < <(list_profiles)
+
+  if [ "$matched" = false ]; then
+    echo "Current account: unknown ($current_id) — not matched to any profile"
+  fi
+}
+
+cmd_list() {
+  local profiles
+  profiles=$(list_profiles)
+
+  if [ -z "$profiles" ]; then
+    echo "No profiles found in $CODEX_DIR"
+    return
+  fi
+
+  local current_id
+  current_id=$(get_account_id "$AUTH_FILE" 2>/dev/null)
+
+  echo "Available profiles:"
+  while IFS= read -r profile; do
+    local pid
+    pid=$(get_account_id "$CODEX_DIR/${profile}-auth.json")
+    if [ "$current_id" = "$pid" ]; then
+      echo "  * $profile ($pid)  ← active"
+    else
+      echo "    $profile ($pid)"
+    fi
+  done <<< "$profiles"
+}
+
+cmd_switch() {
+  local profile="$1"
+
+  if [ -z "$profile" ]; then
+    echo "Available profiles:"
+    local profiles
+    profiles=$(list_profiles)
+    if [ -z "$profiles" ]; then
+      echo "  (none)"
+      exit 1
+    fi
+    local i=1
+    local arr=()
+    while IFS= read -r p; do
+      arr+=("$p")
+      echo "  $i) $p"
+      ((i++))
+    done <<< "$profiles"
+
+    printf "Choose a profile: "
+    read -r choice
+    if [[ "$choice" =~ ^[0-9]+$ ]] && [ "$choice" -ge 1 ] && [ "$choice" -le "${#arr[@]}" ]; then
+      profile="${arr[$((choice-1))]}"
+    else
+      profile="$choice"
+    fi
+  fi
+
+  local source_file="$CODEX_DIR/${profile}-auth.json"
+  if [ ! -f "$source_file" ]; then
+    echo "Error: profile '$profile' not found ($source_file missing)"
+    exit 1
+  fi
+
+  cp "$source_file" "$AUTH_FILE"
+  echo "Switched to profile: $profile"
+}
+
+cmd_add() {
+  # Step 1: name the current profile (if auth.json exists and is unmatched)
+  if [ -f "$AUTH_FILE" ]; then
+    local current_id
+    current_id=$(get_account_id "$AUTH_FILE")
+    local already_saved=false
+
+    while IFS= read -r profile; do
+      local pid
+      pid=$(get_account_id "$CODEX_DIR/${profile}-auth.json")
+      if [ "$current_id" = "$pid" ]; then
+        echo "Current account already saved as profile: $profile"
+        already_saved=true
+        break
+      fi
+    done < <(list_profiles)
+
+    if [ "$already_saved" = false ]; then
+      echo "Current account ($current_id) is not saved as a profile yet."
+      printf "Enter a name for the current profile: "
+      read -r current_name
+      if [ -z "$current_name" ]; then
+        echo "Aborted: profile name cannot be empty"
+        exit 1
+      fi
+      local dest="$CODEX_DIR/${current_name}-auth.json"
+      if [ -f "$dest" ]; then
+        echo "Error: profile '$current_name' already exists"
+        exit 1
+      fi
+      cp "$AUTH_FILE" "$dest"
+      echo "Saved current account as profile: $current_name"
+    fi
+  fi
+
+  # Step 2: name the new profile
+  printf "Enter a name for the new profile: "
+  read -r new_name
+  if [ -z "$new_name" ]; then
+    echo "Aborted: profile name cannot be empty"
+    exit 1
+  fi
+  local new_file="$CODEX_DIR/${new_name}-auth.json"
+  if [ -f "$new_file" ]; then
+    echo "Error: profile '$new_name' already exists"
+    exit 1
+  fi
+
+  # Step 3: confirm logout
+  printf "You will be logged out of the current account. Continue? [y/N] "
+  read -r confirm
+  if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
+    echo "Aborted"
+    exit 0
+  fi
+
+  # Step 4: logout
+  echo "Running: codex logout"
+  codex logout
+  if [ $? -ne 0 ]; then
+    echo "Error: codex logout failed"
+    exit 1
+  fi
+
+  # Step 5: login
+  echo "Running: codex login --device-auth"
+  codex login --device-auth
+  if [ $? -ne 0 ]; then
+    echo "Error: codex login failed"
+    exit 1
+  fi
+
+  # Step 6: save new auth
+  if [ ! -f "$AUTH_FILE" ]; then
+    echo "Error: auth.json not found after login"
+    exit 1
+  fi
+
+  cp "$AUTH_FILE" "$new_file"
+  local new_id
+  new_id=$(get_account_id "$AUTH_FILE")
+  echo "New profile '$new_name' saved ($new_id)"
+}
+
+usage() {
+  echo "Usage: $0 <command> [profile]"
+  echo ""
+  echo "Commands:"
+  echo "  list              List all available profiles"
+  echo "  switch [profile]  Switch to a profile (interactive if omitted)"
+  echo "  add               Add a new profile via device auth login"
+  echo "  current           Show the currently active account"
+  echo ""
+  echo "Examples:"
+  echo "  $0 list"
+  echo "  $0 switch work"
+  echo "  $0 switch          # interactive picker"
+  echo "  $0 add"
+  echo "  $0 current"
+}
+
+case "$1" in
+  list)      cmd_list ;;
+  switch)    cmd_switch "$2" ;;
+  add)       cmd_add ;;
+  current)   show_current ;;
+  ""|--help) usage ;;
+  *)
+    echo "Unknown command: $1"
+    usage
+    exit 1
+    ;;
+esac
